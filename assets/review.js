@@ -269,7 +269,9 @@
       acts.push(['withdraw', 'Withdraw']);
     if (isOwner() && it.status === 'open') acts.push(['accept', 'Accept'], ['reject', 'Reject']);
     if (isOwner() && (it.status === 'accepted' || it.status === 'rejected')) acts.push(['reopen', 'Reopen']);
-    const reply = h('textarea', { rows: 2, placeholder: 'Reply…' });
+    const reply = h('textarea', { rows: 2, placeholder: 'Reply…',
+      oninput: () => replyDrafts.set(it.id, reply.value) });
+    reply.value = replyDrafts.get(it.id) || '';
     return h('article', { class: `rb-card rb-s-${it.status}`, id: `rb-item-${it.id}` },
       h('header', {}, who(it.author_name),
         h('span', { class: 'rb-muted' }, ` · ${isDeletion(it) ? 'suggested deletion' : it.kind === 'suggestion' ? 'suggested edit' : 'comment'}`
@@ -348,15 +350,39 @@
     }
   }
 
+  // Unsent work is never dropped silently. The open composer is mirrored to
+  // localStorage as it is typed (restored if the same box is reopened, even
+  // after a reload); opening another box, Cancel, or leaving the page asks
+  // first when the composer holds anything new.
+  const draftKey = (block, kind) => `coauthors:${meta.paper}:${meta.round}:draft:${block}:${kind}`;
+  let composer = null;   // the open box: { box, kind, label, dirty(), ask(then), discard(), focus() }
+
   function compose(el, kind, quote) {
-    document.querySelector('.rb-compose')?.remove();
+    if (composer && composer.box.isConnected) {
+      if (composer.box.dataset.block === el.id && composer.kind === kind && !quote) {
+        composer.focus(); return;
+      }
+      if (composer.dirty()) { composer.ask(() => compose(el, kind, quote)); return; }
+      composer.discard();
+    }
     const b = meta.blocks[el.id];
+    const dk = draftKey(el.id, kind);
+    let saved = null;
+    try { saved = JSON.parse(store.get(dk) || 'null'); } catch { /* corrupt */ }
+    // a draft of an edit is only valid against the source it was made from
+    if (saved && saved.orig !== b.src) { store.del(dk); saved = null; }
+    if (saved && quote && saved.quote !== quote) saved = null;
+    quote = quote || (saved && saved.quote) || '';
+
     const note = h('textarea', { rows: 3, placeholder: kind === 'comment' ? 'Your comment…' : 'Why (optional)…' });
+    note.value = (saved && saved.note) || '';
     let edit = null, preview = null;
     if (kind === 'deletion') preview = h('div', { class: 'rb-preview' }, diffView(b.src, ''));
     if (kind === 'suggestion') {
+      const start = saved && typeof saved.src === 'string' ? saved.src : b.src;
       edit = h('textarea', { class: 'rb-src', spellcheck: 'true',
-        rows: Math.min(24, b.src.split('\n').length + 2) }, b.src);
+        rows: Math.min(24, start.split('\n').length + 2) });
+      edit.value = start;
       preview = h('div', { class: 'rb-preview' });
       const upd = () => preview.replaceChildren(edit.value === b.src
         ? h('span', { class: 'rb-muted' }, 'Edit the markdown above; your changes show here as tracked changes.')
@@ -364,29 +390,77 @@
       edit.addEventListener('input', upd);
       upd();
     }
+    const dirty = () => !!note.value.trim() || (edit !== null && edit.value !== b.src);
+    const keep = () => {
+      if (dirty()) store.set(dk, JSON.stringify({ orig: b.src, quote, note: note.value,
+        src: edit ? edit.value : null }));
+      else store.del(dk);
+    };
+    note.addEventListener('input', keep);
+    edit?.addEventListener('input', keep);
+
     const title = { comment: 'Comment', suggestion: 'Suggest an edit', deletion: 'Suggest deleting this block' };
+    const noun = { comment: 'comment', suggestion: 'suggested edit', deletion: 'suggested deletion' };
+    const label = `${noun[kind]} on ${b.f}, lines ${b.a}–${b.b}`;
+    const prompt = h('div', { class: 'rb-unsaved', hidden: true });
+    const close = () => { store.del(dk); box.remove(); if (composer?.box === box) composer = null; presenceSoon(); };
+    const save = async () => {
+      const body = kind === 'comment'
+        ? { kind, block: el.id, quote, body: note.value }
+        : { kind: 'suggestion', block: el.id, orig_src: b.src,
+            new_src: edit ? edit.value : '', body: note.value };
+      if (await send(body)) { close(); return true; }
+      return false;
+    };
     const box = h('div', { class: 'rb-ui rb-compose', 'data-block': el.id },
-      h('div', { class: 'rb-muted' }, title[kind], ` · ${b.f}, lines ${b.a}–${b.b}`),
+      h('div', { class: 'rb-muted' }, title[kind], ` · ${b.f}, lines ${b.a}–${b.b}`,
+        saved ? h('span', { class: 'rb-restored' }, ' · unsent draft restored') : null),
       h('div', { class: 'rb-also' }),
       quote ? h('blockquote', {}, quote) : null,
       edit, preview,
       edit ? h('details', { class: 'rb-help-mini' }, h('summary', {}, 'Markdown help'), helpView()) : null,
       note,
+      prompt,
       h('div', { class: 'rb-acts' },
-        h('button', { class: 'rb-btn rb-accept', type: 'button', onclick: async () => {
-          const body = kind === 'comment'
-            ? { kind, block: el.id, quote: quote || '', body: note.value }
-            : { kind: 'suggestion', block: el.id, orig_src: b.src,
-                new_src: edit ? edit.value : '', body: note.value };
-          if (await send(body)) { box.remove(); presenceSoon(); }
-        } }, 'Save'),
+        h('button', { class: 'rb-btn rb-accept', type: 'button', onclick: save }, 'Save'),
+        h('button', { class: 'rb-btn rb-quiet', type: 'button', onclick: () => {
+          if (dirty() && !confirm(`Discard your unsent ${label}?`)) return;
+          close();
+        } }, 'Cancel')));
+
+    // Shown in the box when the user tries to open another one.
+    const ask = (then) => {
+      prompt.hidden = false;
+      prompt.replaceChildren(
+        h('span', {}, `Your ${label} is not saved yet.`),
+        h('button', { class: 'rb-btn rb-accept', type: 'button',
+          onclick: async () => { if (await save()) then(); } }, 'Save it'),
+        h('button', { class: 'rb-btn rb-reject', type: 'button',
+          onclick: () => { close(); then(); } }, 'Discard'),
         h('button', { class: 'rb-btn rb-quiet', type: 'button',
-          onclick: () => { box.remove(); presenceSoon(); } }, 'Cancel')));
+          onclick: () => { prompt.hidden = true; (edit || note).focus(); } }, 'Keep editing'));
+      box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      box.classList.add('rb-flash');
+      setTimeout(() => box.classList.remove('rb-flash'), 1600);
+    };
+    composer = { box, kind, dirty, ask, label, discard: close,
+      focus: () => { box.scrollIntoView({ behavior: 'smooth', block: 'center' }); (edit || note).focus(); } };
+
     el.after(box);
     (edit || note).focus();
     drawPresence();
     presenceSoon();
   }
+
+  // Reply boxes live in the panel, which is redrawn on every refresh:
+  // their text is kept here so a redraw does not wipe it.
+  const replyDrafts = new Map();
+
+  addEventListener('beforeunload', (e) => {
+    const open = (composer && composer.box.isConnected && composer.dirty())
+      || [...replyDrafts.values()].some((v) => v.trim());
+    if (open) { e.preventDefault(); e.returnValue = ''; }
+  });
 
   // ------------------------------------------------------------ side rail
   // Shown where the screen leaves room left of the text (review.css).
@@ -570,7 +644,8 @@
   async function send(body, field) {
     try {
       await api('POST', `/rounds/${meta.round}/items`, body);
-      if (field) field.value = '';
+      // the input event also clears the kept reply draft before the redraw
+      if (field) { field.value = ''; field.dispatchEvent(new Event('input')); }
       await refresh(true);
       return true;
     } catch (e) { alert(`Not saved: ${e.message}`); return false; }

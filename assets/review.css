@@ -135,6 +135,13 @@ div.rb:hover .rb-tool, div.rb.rb-active .rb-tool, .rb-tool:focus-visible { opaci
   border: 1px solid var(--rb-rule); border-radius: 4px; padding: 6px 8px; resize: vertical;
 }
 .rb-ui textarea.rb-src { font: 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
+.rb-unsaved {
+  display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+  padding: 6px 8px; border-radius: 4px; background: var(--rb-hl);
+}
+.rb-unsaved[hidden] { display: none; }
+.rb-unsaved > span { margin-right: auto; }
+.rb-restored { font-style: italic; }
 .rb-preview { padding: 6px 8px; border: 1px dashed var(--rb-rule); border-radius: 4px; }
 .rb-acts { display: flex; gap: 6px; flex-wrap: wrap; }
 .rb-ui blockquote { margin: 0; padding: 2px 10px; border-left: 3px solid var(--rb-hl); color: var(--rb-muted); }
